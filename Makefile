@@ -19,6 +19,7 @@ pstree: pstree.c comm.h i18n.h
 
 test: pstree
 	./tests/run.sh ./pstree
+	./tests/hide-apple.sh ./pstree
 
 install: pstree
 	install -d $(DESTDIR)$(BINDIR) $(DESTDIR)$(MANDIR)

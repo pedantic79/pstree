@@ -38,6 +38,33 @@ make install PREFIX=/usr/local    # installs bin/pstree and the man page
 
 Needs the Xcode command line tools. `PREFIX` defaults to `/usr/local`.
 
+## Hiding Apple's processes
+
+macOS starts hundreds of its own processes, so most of a plain `pstree` is
+launchd's children. `pstree -x` (`--hide-apple`) leaves them out:
+
+```
+$ pstree -x
+launchd─┬─Google Chrome─┬─...
+        │               └─50*[{Google Chrome}]
+        ├─Terminal─┬─login───zsh───pstree
+        │          └─6*[{Terminal}]
+        └─ssh-agent
+```
+
+A process is Apple's when its executable is in a directory that System
+Integrity Protection reserves for macOS: `/System/` (which also covers
+Safari's cryptexes), `/Library/Apple/`, `/usr/libexec/`, `/usr/sbin/` and
+`/sbin/`. `/bin` and `/usr/bin` are left out, since shells, `ssh` and `git`
+run from there. Only subtrees made of nothing but Apple's processes are
+hidden: Apple's processes stay on the path down to anything else (so
+`launchd───Terminal───login───zsh` stays), and below anything else (so a
+`ping` or `lsof` you run stays). The PID you ask for is always shown.
+
+psmisc has no such option. `tests/hide-apple.sh` tests it: it reruns
+psmisc's cases with `-x`, which must not change them, and checks the
+hiding on the live system.
+
 ## Differences from psmisc on Linux
 
 - **Other users' processes.** macOS only gives a process's arguments, threads

@@ -104,6 +104,7 @@ typedef struct _proc {
 /* For flags above */
 #define PFLAG_HILIGHT   0x01
 #define PFLAG_THREAD    0x02
+#define PFLAG_APPLE     0x04
 
 typedef struct _child {
     PROC *child;
@@ -153,7 +154,7 @@ static int *more = NULL;
 
 static int print_args = 0, compact = 1, user_change = 0, pids = 0, pgids = 0,
     show_parents = 0, by_pid = 0, trunc = 1, wait_end = 0,
-    thread_names = 0, hide_threads = 0, show_paths = 0;
+    thread_names = 0, hide_threads = 0, show_paths = 0, hide_apple = 0;
 static int output_width = 132;
 static int cur_x = 1;
 static char last_char = 0;
@@ -926,6 +927,74 @@ static int read_cmdline(pid_t pid, char *buffer, size_t buffer_size)
 }
 
 /*
+ * --hide-apple: Apple's processes are those whose executable is in a
+ * SIP-protected directory that only macOS writes to. /bin and /usr/bin
+ * are left out: they hold the shells and tools people run themselves.
+ * /System/ also covers the cryptexes in /System/Volumes/Preboot. A
+ * process whose path can't be read is not Apple's, except kernel_task
+ * (PID 0), which has no executable.
+ */
+static int is_apple(pid_t pid)
+{
+    static const char *const prefixes[] = {
+        "/System/", "/Library/Apple/", "/usr/libexec/", "/usr/sbin/", "/sbin/"
+    };
+    char path[PROC_PIDPATHINFO_MAXSIZE];
+    size_t i;
+
+    if (pid == 0)
+        return 1;
+    if (proc_pidpath(pid, path, sizeof path) <= 0)
+        return 0;
+
+    for (i = 0; i < sizeof prefixes / sizeof *prefixes; i++)
+        if (!strncmp(path, prefixes[i], strlen(prefixes[i])))
+            return 1;
+    return 0;
+}
+
+/*
+ * --hide-apple: unlink the subtrees that hold only Apple's processes.
+ * An Apple process stays when something below it stays, which keeps the
+ * path from launchd to the user's processes, and when something above it
+ * is not Apple's, which keeps the tools the user runs (ping, lsof).
+ * Threads go with their process. Unlinked processes stay in the list,
+ * already pruned, so "pstree PID" and -s still find them.
+ * Returns whether current stays.
+ */
+static int prune_apple(PROC *current, int below_other)
+{
+    CHILD **walk, *gone;
+    int keep;
+
+    below_other = below_other || !(current->flags & PFLAG_APPLE);
+    keep = below_other;
+
+    for (walk = &current->children; *walk; ) {
+        if ((*walk)->child->flags & PFLAG_THREAD) {
+            walk = &(*walk)->next;
+        } else if (prune_apple((*walk)->child, below_other)) {
+            keep = 1;
+            walk = &(*walk)->next;
+        } else {
+            gone = *walk;
+            *walk = gone->next;
+            free(gone);
+        }
+    }
+    return keep;
+}
+
+static void hide_apple_procs(void)
+{
+    PROC *walk;
+
+    for (walk = list; walk; walk = walk->next)
+        if (!walk->parent)
+            (void) prune_apple(walk, 0);
+}
+
+/*
  * Add a process's threads as {name} children. Listing them is only
  * allowed for our own processes (or as root), so others show none.
  */
@@ -1054,6 +1123,8 @@ static void read_proc(const pid_t root_pid)
 
     this = add_proc(comm, pid, ppid, pgid, uid, args, size, 0,
                     process_age_sec, lnksize ? buffer2 : NULL, lnksize);
+    if (hide_apple && is_apple(pid))
+      this->flags |= PFLAG_APPLE;
     if (!hide_threads)
       add_threads(this, comm);
   }
@@ -1094,7 +1165,7 @@ static void fix_orphans(const pid_t root_pid)
 static void usage(void)
 {
     fprintf(stderr, _(
-             "Usage: pstree [-acglpPstTu] [ -h | -H PID ] [ -n ]\n"
+             "Usage: pstree [-acglpPstTux] [ -h | -H PID ] [ -n ]\n"
              "              [ -A | -G | -U ] [ PID | USER ]\n"
              "   or: pstree -V\n"));
     fprintf(stderr, _(
@@ -1128,6 +1199,8 @@ static void usage(void)
              "  -V, --version       display version information\n"));
     fprintf(stderr, _(
              "  -P, --show-paths    show full path to the selected process\n"));
+    fprintf(stderr, _(
+             "  -x, --hide-apple    hide subtrees made of only Apple's processes\n"));
     fprintf(stderr, _("\n"
               "  PID    start at this PID; default is 1 (launchd)\n"
               "  USER   show only trees rooted at processes of this user\n\n"));
@@ -1176,6 +1249,7 @@ int main(int argc, char **argv)
         {"unicode", 0, NULL, 'U'},
         {"version", 0, NULL, 'V'},
         {"show-paths", 0, NULL, 'P'},
+        {"hide-apple", 0, NULL, 'x'},
         { 0, 0, 0, 0 }
     };
 
@@ -1220,7 +1294,7 @@ int main(int argc, char **argv)
     }
 
     while ((c =
-            getopt_long(argc, argv, "aAcC:GhH:npglstTuUVP", options,
+            getopt_long(argc, argv, "aAcC:GhH:npglstTuUVPx", options,
                         NULL)) != -1)
         switch (c) {
         case 'a':
@@ -1297,6 +1371,9 @@ int main(int argc, char **argv)
         case 'P':
             show_paths = 1;
             break;
+        case 'x':
+            hide_apple = 1;
+            break;
         default:
             usage();
         }
@@ -1315,6 +1392,8 @@ int main(int argc, char **argv)
     if (optind != argc)
         usage();
     read_proc(root_pid);
+    if (hide_apple)
+        hide_apple_procs();
     for (current = find_proc(highlight); current;
          current = current->parent)
         current->flags |= PFLAG_HILIGHT;
