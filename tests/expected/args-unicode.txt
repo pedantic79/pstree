@@ -1,0 +1,10 @@
+bash -c...
+  ├─bash -c sleep N & sleep N & wait
+  │   ├─sleep N
+  │   └─sleep N
+  ├─bash -c sleep N; : first-argument second-argument...
+  │   └─sleep N
+  ├─bash -c sleep N; :fi
+  │   └─sleep N
+  ├─sleep N
+  └─sleep N

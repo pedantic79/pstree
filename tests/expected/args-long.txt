@@ -1,0 +1,10 @@
+bash -c \N  sleep N &\N  sleep N &\N  bash -c "sleep N & sleep N & wait" &\N  bash -c "sleep N; :" first-argument second-argument \\\N       a-much-longer-third-argument-that-does-not-fit-in-sixty-columns fourth &\N  exec -a /usr/local/libexec/argv-zero-is-long/bash bash -c "sleep N; :" first second &\N  wait\N
+  |-bash -c sleep N & sleep N & wait
+  |   |-sleep N
+  |   `-sleep N
+  |-bash -c sleep N; : first-argument second-argument a-much-longer-third-argument-that-does-not-fit-in-sixty-columns fourth
+  |   `-sleep N
+  |-bash -c sleep N; : first second
+  |   `-sleep N
+  |-sleep N
+  `-sleep N

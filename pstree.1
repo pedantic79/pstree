@@ -6,7 +6,7 @@
 .\" the Free Software Foundation; either version 2 of the License, or
 .\" (at your option) any later version.
 .\"
-.TH PSTREE 1 2025-10-21 psmisc "User Commands"
+.TH PSTREE 1 2025-10-21 "psmisc (macOS port)" "User Commands"
 .SH NAME
 pstree \- display a tree of processes
 .SH SYNOPSIS
@@ -18,7 +18,7 @@ pstree \- display a tree of processes
 shows running processes as a tree.  The tree is rooted at either
 .I pid
 or
-.B init
+.B launchd
 if
 .I pid
 is omitted.  If a user name is specified, all process trees rooted at
@@ -60,11 +60,15 @@ will not return until that has happened.  This is useful for when
 .B pstree
 is run in a xterminal.
 .PP
-Certain kernel or mount parameters, such as the \fIhidepid\fR option for procfs,
-will hide information for some processes. In these situations
+macOS only shows a process's arguments, threads and full name to its
+owner and to root.  For other users' processes
 .B pstree
-will attempt to build the tree without this information, showing process
-names as question marks.
+shows no threads, shows the name without arguments under
+.BR \-a ,
+and takes the name from the executable when the kernel's copy is cut
+short.  Run it with
+.B sudo
+to see everything.
 
 .SH OPTIONS
 .TP
@@ -111,9 +115,6 @@ fails when using
 if highlighting is not
 available.
 .TP
-\fB\-k\fR, \fB\-\-kthreads\fR
-Show kernel threads.
-.TP
 \fB\-l\fR, \fB\-\-long\fR
 Display long lines.  By default, lines are truncated to either the COLUMNS
 environment variable or the display width.  If neither of these methods work,
@@ -123,17 +124,9 @@ the default of 132 columns is used.
 Sort processes with the same parent by PID instead of by name. 
 (Numeric sort.)
 .TP
-\fB\-N\fR, \fB\-\-ns-sort=\fITYPE\fR
-Show individual trees for each namespace of \fITYPE\fR.  The
-available types are:
-.IR ipc ", " mnt ", " net ", " pid ", " time ", " user ", " uts .
-Regular users don't
-have access to other users' processes information, so the output will be
-limited.
-.TP
 \fB\-p\fR, \fB\-\-show\-pids\fR
 Show PIDs.  PIDs are shown as decimal numbers in parentheses after each
-process name.
+process name.  Threads show their 64-bit macOS thread ID.
 .B \-p
 implicitly disables compaction.
 .TP
@@ -142,10 +135,6 @@ Show the full path to the running process on disk.
 .TP
 \fB\-s\fR, \fB\-\-show\-parents\fR
 Show parent processes of the specified process.
-.TP
-\fB\-S\fR, \fB\-\-ns\-changes\fR
-Show namespaces transitions.  Like \fB\-N\fR, the output is limited when running
-as a regular user.
 .TP
 \fB\-t\fR, \fB\-\-thread\-names\fR
 Show full names for threads when available.
@@ -159,25 +148,13 @@ uid of its parent, the new uid is shown in parentheses after the
 process name.
 .TP
 \fB\-U\fR, \fB\-\-unicode\fR
-Use UTF-8 (Unicode) line drawing characters.  Under Linux 1.1-54 and
-above, UTF-8 mode is entered on the console with
-.B echo \-e '\\033%8'
-and left with
-.BR "echo \-e '\\033%@'" .
+Use UTF-8 (Unicode) line drawing characters.  This is the default when
+output goes to a terminal and the locale's character set is UTF-8.
 .TP
 \fB\-V\fR, \fB\-\-version\fR
 Display version information.
-.TP
-\fB\-Z\fR, \fB\-\-security\-context\fR
-Show the current security attributes of the process. For SELinux systems this
-will be the security context.
-.SH FILES
-.TP
-/proc
-location of the proc file system
 .SH BUGS
 Some character sets may be incompatible with the VT100 characters.
 .SH "SEE ALSO"
 .BR ps (1),
-.BR top (1),
-.BR proc (5).
+.BR top (1).

@@ -1,0 +1,6 @@
+bash-+-bash-+-sleep
+     |      `-sleep
+     |-bash---sleep
+     |-bash---sleep
+     |-sleep
+     `-sleep

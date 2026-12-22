@@ -1,0 +1,17 @@
+# One pstree option set per line; each runs on the tree from mktree.sh.
+# The name before ":" is the expected-output file in tests/expected/. A
+# leading "~" also squeezes runs of spaces before comparing, for output
+# with PIDs or user names, whose widths differ between machines.
+default:
+ascii: -A
+unicode: -U
+compact-not: -c -A
+~pids: -p -A
+~pgids: -g -A
+~numeric: -n -p -A
+args: -a -A
+args-unicode: -a -U
+args-long: -a -l -A
+~args-pids: -a -p -A
+~uid-changes: -u -A
+hide-threads: -T -A

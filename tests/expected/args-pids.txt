@@ -1,0 +1,10 @@
+bash,N -c...
+  |-bash,N -c sleep N & sleep N & wait
+  |   |-sleep,N N
+  |   `-sleep,N N
+  |-bash,N -c sleep N; : first-argument ...
+  |   `-sleep,N N
+  |-bash,N -c sleep N; :fi
+  |   `-sleep,N N
+  |-sleep,N N
+  `-sleep,N N

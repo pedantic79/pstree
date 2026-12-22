@@ -17,6 +17,10 @@
  *  You should have received a copy of the GNU General Public License
  *  along with this program; if not, write to the Free Software
  *  Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
+ *
+ * macOS port: process data comes from sysctl(3) and libproc instead of
+ * /proc. Linux-only features (namespaces, security contexts, kernel
+ * threads) are removed; the tree layout and output are unchanged.
  */
 
 
@@ -29,19 +33,20 @@
 #include <string.h>
 #include <ctype.h>
 #include <unistd.h>
-#include <fcntl.h>
 #include <getopt.h>
 #include <pwd.h>
-#include <dirent.h>
 #include <errno.h>
 #include <curses.h>
 #include <term.h>
 #include <termios.h>
 #include <langinfo.h>
 #include <assert.h>
+#include <stdint.h>
 #include <sys/types.h>
-#include <sys/stat.h>
 #include <sys/ioctl.h>
+#include <sys/sysctl.h>
+#include <sys/time.h>
+#include <libproc.h>
 #include <limits.h>
 #include <locale.h>
 #include <time.h>
@@ -50,32 +55,12 @@
 #include "i18n.h"
 #include "comm.h"
 
-#ifdef WITH_SELINUX
-#include <dlfcn.h>
-#include <selinux/selinux.h>
-#endif /*WITH_SELINUX */
+/* Private flavor (xnu bsd/sys/proc_info_private.h): 64-bit thread IDs */
+#ifndef PROC_PIDLISTTHREADIDS
+#define PROC_PIDLISTTHREADIDS 28
+#endif
 
-#ifdef WITH_APPARMOR
-#include <dlfcn.h>
-#include <sys/apparmor.h>
-#endif /* WITH_APPARMOR */
-
-#if !defined(WITH_SELINUX) && !defined(WITH_APPARMOR)
-typedef void* security_context_t; /* DUMMY to remove most ifdefs */
-#endif /* !WITH_SELINUX && !WITH_APPARMOR  */
-
-extern const char *__progname;
-
-#define PROC_BASE    "/proc"
-#define PROCPATHLEN  64   // must hold /proc/2000222000/task/2000222000/cmdline
-
-#if defined(__FreeBSD_kernel__) || defined(__FreeBSD__)
-#define DEFAULT_ROOT_PID 0
-#else
 #define DEFAULT_ROOT_PID 1
-#endif /* __FreeBSD__ */
-
-#define KTHREADD_PID 2
 
 /* UTF-8 defines by Johan Myreen, updated by Ben Winslow */
 #define UTF_V        "\342\224\202"        /* U+2502, Vertical line drawing char */
@@ -94,43 +79,20 @@ extern const char *__progname;
 
 #define THREAD_FORMAT        "{%.*s}"        /* Format for thread names */
 
-enum ns_type {
-    CGROUPNS = 0,
-    IPCNS,
-    MNTNS,
-    NETNS,
-    PIDNS,
-    USERNS,
-    UTSNS,
-    TIMENS,
-    NUM_NS
-};
-
 enum color_type {
     COLOR_NONE = 0,
     COLOR_AGE,
     NUM_COLOUR
 };
 
-static const char *ns_names[] = {
-    [CGROUPNS] = "cgroup",
-    [IPCNS] = "ipc",
-    [MNTNS] = "mnt",
-    [NETNS] = "net",
-    [PIDNS] = "pid",
-    [USERNS] = "user",
-    [UTSNS] = "uts",
-    [TIMENS] = "time",
-};
-
 typedef struct _proc {
     char comm[COMM_LEN + 2 + 1]; /* add another 2 for thread brackets */
     char **argv;                /* only used : argv[0] is 1st arg; undef if argc < 1 */
     int argc;                        /* with -a   : number of arguments, -1 if swapped    */
-    pid_t pid;
+    pid_t pid;                  /* for threads: the owning process */
+    uint64_t tid;               /* threads only: macOS thread ID */
     pid_t pgid;
     uid_t uid;
-    ino_t ns[NUM_NS];
     char flags;
     double age;
     char *path;
@@ -147,12 +109,6 @@ typedef struct _child {
     PROC *child;
     struct _child *next;
 } CHILD;
-
-struct ns_entry {
-    ino_t number;
-    CHILD *children;
-    struct ns_entry *next;
-};
 
 static struct {
     const char *empty_2;        /*    */
@@ -196,149 +152,14 @@ static int *width = NULL;
 static int *more = NULL;
 
 static int print_args = 0, compact = 1, user_change = 0, pids = 0, pgids = 0,
-    show_parents = 0, by_pid = 0, trunc = 1, wait_end = 0, ns_change = 0,
-    thread_names = 0, hide_threads = 0, show_paths = 0,
-    kthreads = 0;
-static int show_scontext = 0;
+    show_parents = 0, by_pid = 0, trunc = 1, wait_end = 0,
+    thread_names = 0, hide_threads = 0, show_paths = 0;
 static int output_width = 132;
 static int cur_x = 1;
 static char last_char = 0;
 static int dumped = 0;                /* used by dump_by_user */
 static int charlen = 0;                /* length of character */
 static enum color_type color_highlight = COLOR_NONE;
-
-/*
- * Find the root PID.
- * Check to see if PID 0 exists, such as in LXC
- * Otherwise return 0 for BSD, 1 for others
- */
-static pid_t find_root_pid(void)
-{
-    struct stat s;
-
-    if (stat(PROC_BASE "/0", &s) == 0)
-        return 0;
-    return DEFAULT_ROOT_PID;
-}
-
-const char *get_ns_name(enum ns_type id) {
-    if (id >= NUM_NS)
-        return NULL;
-    return ns_names[id];
-}
-
-static enum ns_type get_ns_id(const char *name) {
-    int i;
-
-    for (i = 0; i < NUM_NS; i++)
-        if (!strcmp(ns_names[i], name))
-            return i;
-    return NUM_NS;
-}
-
-static int verify_ns(enum ns_type id)
-{
-    char filename[50];
-    struct stat s;
-
-    snprintf(filename, 50, "/proc/%i/ns/%s", getpid(), get_ns_name(id));
-
-    return stat(filename, &s);
-}
-
-static inline void new_proc_ns(PROC *ns_task)
-{
-    struct stat st;
-    char buff[50];
-    pid_t pid = ns_task->pid;
-    int i;
-
-    for (i = 0; i < NUM_NS; i++) {
-        snprintf(buff, sizeof(buff), "/proc/%i/ns/%s", pid,
-                 get_ns_name(i));
-        if (stat(buff, &st)) {
-            ns_task->ns[i] = 0;
-            continue;
-        }
-        ns_task->ns[i] = st.st_ino;
-    }
-}
-
-static void find_ns_and_add(struct ns_entry **root, PROC *r, enum ns_type id)
-{
-    struct ns_entry *ptr, *last = NULL;
-    CHILD *tmp_child, **c;
-
-    for (ptr = *root; ptr; ptr = ptr->next) {
-        if (ptr->number == r->ns[id])
-            break;
-        last = ptr;
-    }
-
-    if (!ptr) {
-
-        if (!(ptr = malloc(sizeof(*ptr)))) {
-            perror("malloc");
-            exit(1);
-        }
-
-        memset(ptr, 0, sizeof(*ptr));
-        ptr->number = r->ns[id];
-        if (*root == NULL)
-            *root = ptr;
-        else
-            last->next = ptr;
-    }
-
-    /* move the child to under the namespace's umbrella */
-    for (c = &ptr->children; *c; c = &(*c)->next)
-        ;
-
-    if (!(*c = malloc(sizeof(CHILD)))) {
-        perror("malloc");
-        exit(1);
-    }
-
-    (*c)->child = r;
-    (*c)->next = NULL;
-
-    /* detaching from parent */
-    if (r->parent) {
-        for (c = &r->parent->children; *c; c = &(*c)->next) {
-            if ((*c)->child == r) {
-                tmp_child = (*c)->next;
-                free(*c);
-                *c = tmp_child;
-                break;
-            }
-        }
-        r->parent = NULL;
-    }
-
-}
-
-static PROC *find_proc(pid_t pid);
-static void sort_by_namespace(PROC *r, enum ns_type id, struct ns_entry **root)
-{
-    CHILD *walk, *next;
-
-    /* first run, find the first process */
-    if (!r) {
-        r = find_proc(1);
-        if (!r)
-            return;
-    }
-
-    if (r->parent == NULL || r->parent->ns[id] != r->ns[id])
-        find_ns_and_add(root, r, id);
-
-    walk = r->children;
-    while (walk) {
-        next = walk->next;
-        sort_by_namespace(walk->child, id, root);
-        walk = next;
-    }
-}
 
 static void fix_orphans(const pid_t root_pid);
 
@@ -437,19 +258,6 @@ static void free_proc()
     list = NULL;
 }
 
-static void free_namespace(struct ns_entry **nsroot)
-{
-    struct ns_entry *walk, *next;
-    walk = *nsroot;
-    while (walk != NULL) {
-        next = walk->next;
-        free_children(walk->children);
-        free(walk);
-        walk = next;
-    }
-    *nsroot = NULL;
-}
-
 static void out_char(char c)
 {
     if (charlen == 0) {                /* "new" character */
@@ -497,110 +305,13 @@ static int out_int(int x)
     return digits;
 }
 
-#ifdef WITH_SELINUX
-static bool out_selinux_context(const PROC *current)
+/* macOS thread IDs are 64-bit, so they don't fit out_int() */
+static void out_tid(uint64_t tid)
 {
-    static void (*my_freecon)(char*) = 0;
-    static int (*my_getpidcon)(pid_t pid, char **context) = 0;
-    static int (*my_is_selinux_enabled)(void) = 0;
-    static int selinux_enabled = 0;
-    static int tried_load = 0;
-    bool ret = false;
-    char *context;
+    char buf[21];
 
-    if (!my_getpidcon && !tried_load) {
-        void *handle = dlopen("libselinux.so.1", RTLD_NOW);
-        if (handle) {
-            my_freecon = dlsym(handle, "freecon");
-            if (dlerror())
-                my_freecon = 0;
-            dlerror();
-            my_getpidcon = dlsym(handle, "getpidcon");
-            if (dlerror())
-                my_getpidcon = 0;
-            my_is_selinux_enabled = dlsym(handle, "is_selinux_enabled");
-            if (dlerror())
-                my_is_selinux_enabled = 0;
-            else
-                selinux_enabled = my_is_selinux_enabled();
-        }
-        tried_load++;
-    }
-    if (my_getpidcon && selinux_enabled && !my_getpidcon(current->pid, &context)) {
-        out_string(context);
-        my_freecon(context);
-        ret = true;
-    }
-    return ret;
-}
-#endif /* WITH_SELINUX */
-
-#ifdef WITH_APPARMOR
-static bool out_apparmor_context(const PROC *current)
-{
-    static int (*my_aa_gettaskcon)(pid_t pid, char **context, char **mode) = 0;
-    static int (*my_aa_is_enabled)(void) = 0;
-    static int apparmor_enabled = 0;
-    static int tried_load = 0;
-    bool ret = false;
-    char *context;
-
-    if (!my_aa_gettaskcon && !tried_load) {
-        void *handle = dlopen("libapparmor.so.1", RTLD_NOW);
-        if (handle) {
-            my_aa_gettaskcon = dlsym(handle, "aa_gettaskcon");
-            if (dlerror())
-                my_aa_gettaskcon = 0;
-            my_aa_is_enabled = dlsym(handle, "aa_is_enabled");
-            if (dlerror())
-                my_aa_is_enabled = 0;
-            else
-                apparmor_enabled = my_aa_is_enabled();
-        }
-        tried_load++;
-    }
-    if (my_aa_gettaskcon && apparmor_enabled && my_aa_gettaskcon(current->pid, &context, NULL) >= 0) {
-        out_string(context);
-        free(context);
-        ret = true;
-    }
-    return ret;
-}
-#endif /* WITH_APPARMOR */
-
-/*
- * Print the security context of the current process. This is largely lifted
- * from pr_context from procps ps/output.c
- */
-static void out_scontext(const PROC *current)
-{
-    bool success = false;
-    out_string("`");
-
-#ifdef WITH_SELINUX
-    success = out_selinux_context(current);
-#endif /* WITH_SELINUX */
-
-#ifdef WITH_APPARMOR
-    success |= out_apparmor_context(current);
-#endif /* WITH_APPARMOR */
-
-    if (!success) {
-        FILE *file;
-        char path[50];
-        char readbuf[BUFSIZ+1];
-        int num_read;
-        snprintf(path, sizeof path, "/proc/%d/attr/current", current->pid);
-        if ( (file = fopen(path, "r")) != NULL) {
-            if (fgets(readbuf, BUFSIZ, file) != NULL) {
-                num_read = strlen(readbuf);
-                readbuf[num_read-1] = '\0';
-                out_string(readbuf);
-            }
-            fclose(file);
-        }
-    }
-    out_string("'");
+    snprintf(buf, sizeof buf, "%llu", (unsigned long long) tid);
+    out_string(buf);
 }
 
 static void out_newline(void)
@@ -636,15 +347,25 @@ static void print_proc_color(const int process_age)
     }
 }
 
+/*
+ * Threads are skipped: on macOS thread IDs and PIDs are separate number
+ * spaces, and a thread's pid field holds its owning process.
+ */
 static PROC *find_proc(pid_t pid)
 {
     PROC *walk;
 
     for (walk = list; walk; walk = walk->next) {
-        if (walk->pid == pid)
+        if (walk->pid == pid && !(walk->flags & PFLAG_THREAD))
             return walk;
     }
     return NULL;
+}
+
+/* Key for -n: threads sort by thread ID, processes by PID */
+static uint64_t sort_id(const PROC *p)
+{
+    return (p->flags & PFLAG_THREAD) ? p->tid : (uint64_t) p->pid;
 }
 
 static PROC *new_proc(const char *comm, pid_t pid, uid_t uid)
@@ -659,6 +380,7 @@ static PROC *new_proc(const char *comm, pid_t pid, uid_t uid)
     strncpy(new->comm, comm, COMM_LEN+2);
     new->comm[COMM_LEN+1] = '\0';     /* make sure nul terminated*/
     new->pid = pid;
+    new->tid = 0;
     new->uid = uid;
     new->flags = 0;
     new->argc = 0;
@@ -667,7 +389,6 @@ static PROC *new_proc(const char *comm, pid_t pid, uid_t uid)
     new->children = NULL;
     new->parent = NULL;
     new->next = list;
-    new_proc_ns(new);
     return list = new;
 }
 
@@ -684,7 +405,7 @@ static void add_child(PROC * parent, PROC * child)
     new->child = child;
     for (walk = &parent->children; *walk; walk = &(*walk)->next)
         if (by_pid) {
-            if ((*walk)->child->pid > child->pid)
+            if (sort_id((*walk)->child) > sort_id(child))
                 break;
         } else if ((cmp = strcmp((*walk)->child->comm, child->comm)) > 0) {
             break; }
@@ -763,7 +484,7 @@ rename_proc(PROC *this, const char *comm, uid_t uid)
     }
 }
 
-static void
+static PROC *
 add_proc(const char *comm, pid_t pid, pid_t ppid, pid_t pgid, uid_t uid,
          const char *args, int args_size, char isthread, double process_age_sec,
          const char *path, int path_size)
@@ -792,23 +513,37 @@ add_proc(const char *comm, pid_t pid, pid_t ppid, pid_t pgid, uid_t uid,
       add_child(parent, this);
       this->parent = parent;
     }
+    return this;
+}
+
+/*
+ * Threads get their own entry rather than going through add_proc(),
+ * because a thread ID can equal an unrelated PID on macOS.
+ */
+static void
+add_thread(PROC *process, const char *threadname, uint64_t tid)
+{
+    PROC *this;
+
+    this = new_proc(threadname, process->pid, process->uid);
+    this->tid = tid;
+    this->pgid = process->pgid;
+    this->age = process->age;
+    this->flags |= PFLAG_THREAD;
+
+    add_child(process, this);
+    this->parent = process;
 }
 
 
 static int tree_equal(const PROC * a, const PROC * b)
 {
     const CHILD *walk_a, *walk_b;
-    int i;
 
     if (strcmp(a->comm, b->comm))
         return 0;
     if (user_change && a->uid != b->uid)
         return 0;
-    if (ns_change) {
-        for (i = 0; i < NUM_NS; i++)
-            if (a->ns[i] != b->ns[i])
-                return 0;
-    }
     for (walk_a = a->children, walk_b = b->children; walk_a && walk_b;
          walk_a = walk_a->next, walk_b = walk_b->next)
         if (!tree_equal(walk_a->child, walk_b->child))
@@ -878,7 +613,10 @@ dump_tree(PROC * current, int level, int rep, int leaf, int last,
     offset = cur_x;
     if (pids) {
         out_char(info++ ? ',' : '(');
-        (void) out_int(current->pid);
+        if (current->flags & PFLAG_THREAD)
+            out_tid(current->tid);
+        else
+            (void) out_int(current->pid);
     }
     if (pgids) {
         out_char(info++ ? ',' : '(');
@@ -890,20 +628,6 @@ dump_tree(PROC * current, int level, int rep, int leaf, int last,
             out_string(pw->pw_name);
         else
             (void) out_int(current->uid);
-    }
-    if (ns_change && current->parent) {
-        for (i = 0; i < NUM_NS; i++) {
-            if (current->ns[i] == 0 || current->parent->ns[i] == 0)
-                continue;
-            if (current->ns[i] != current->parent->ns[i]) {
-                out_char(info++ ? ',' : '(');
-                out_string(get_ns_name(i));
-            }
-        }
-    }
-    if (show_scontext) {
-        out_char(info++ ? ',' : '(');
-        out_scontext(current);
     }
     if (show_paths && current->path) {
         out_char(info++ ? ',' : '(');
@@ -930,7 +654,7 @@ dump_tree(PROC * current, int level, int rep, int leaf, int last,
         }
     }
     reset_color();
-    if (show_scontext || print_args || !current->children)
+    if (print_args || !current->children)
     {
         while (closing--)
             out_char(']');
@@ -939,7 +663,7 @@ dump_tree(PROC * current, int level, int rep, int leaf, int last,
     ensure_buffer_capacity(level);
     more[level] = !last;
 
-    if (show_scontext || print_args)
+    if (print_args)
     {
         width[level] = swapped + (comm_len > 1 ? 0 : -1);
         count=0;
@@ -1017,27 +741,12 @@ static void dump_by_user(PROC * current, uid_t uid)
     if (current->uid == uid) {
         if (dumped)
             putchar('\n');
-        printf("dump tree pid=%d uid=%d\n", current->pid, uid);
         dump_tree(current, 0, 1, 1, 1, uid, 0);
         dumped = 1;
         return;
     }
     for (walk = current->children; walk; walk = walk->next)
         dump_by_user(walk->child, uid);
-}
-
-static void dump_by_namespace(struct ns_entry *root)
-{
-    struct ns_entry *ptr = root;
-    CHILD *c;
-    char buff[14];
-
-    for ( ; ptr; ptr = ptr->next) {
-        snprintf(buff, sizeof(buff), "[%li]\n", (long int)ptr->number);
-        out_string(buff);
-        for (c = ptr->children; c; c = c->next)
-            dump_tree(c->child, 0, 1, 1, 1, 0, 0);
-    }
 }
 
 static void trim_tree_by_parent(PROC * current)
@@ -1057,98 +766,226 @@ static void trim_tree_by_parent(PROC * current)
 }
 
 
-/* process age from jiffies to seconds via uptime
- * Cannot use /proc/uptime as this can change in containers
- * but process start time does not
- */
-static double process_age(const unsigned long long jf)
+/* Seconds since the process started, from its kinfo_proc start time */
+static double process_age(const struct timeval *start)
 {
-    struct timespec ts;
-    double sc_clk_tck;
+    struct timeval now;
     double age;
 
-    if (clock_gettime(CLOCK_BOOTTIME, &ts) != 0) {
-        perror("clock_gettime():");
+    if (gettimeofday(&now, NULL) != 0) {
+        perror("gettimeofday():");
         exit(EXIT_FAILURE);
     }
 
-    if ( (sc_clk_tck = sysconf(_SC_CLK_TCK)) < 0) {
-        perror("sysconf(CLK_TCK):");
-        exit(EXIT_FAILURE);
-    }
-
-    age = (ts.tv_sec + ts.tv_nsec * 1.0e-9)  - jf / sc_clk_tck;
-    if (age < 0L)
-        return 0L;
+    age = (now.tv_sec - start->tv_sec) + (now.tv_usec - start->tv_usec) * 1.0e-6;
+    if (age < 0)
+        return 0;
     return age;
 }
 
-static char* get_threadname(const pid_t pid, const int tid, const char *comm)
+static char* get_threadname(const pid_t pid, const uint64_t tid, const char *comm)
 {
-    FILE *file;
-    char *thread_comm, *endcomm, *threadname;
-    char *path = NULL;
-    int len, nbytes;
-    char readbuf[BUFSIZ + 1];
+    struct proc_threadinfo ti;
+    char *threadname;
 
     if (! (threadname = malloc(COMM_LEN + 2 + 1))) {
         exit(2);
     }
-    if (!thread_names) {
-        sprintf(threadname, THREAD_FORMAT, COMM_LEN, comm);
+
+    if (thread_names
+            && proc_pidinfo(pid, PROC_PIDTHREADID64INFO, tid, &ti, sizeof ti) == sizeof ti
+            && ti.pth_name[0] != '\0') {
+        sprintf(threadname, THREAD_FORMAT, COMM_LEN, ti.pth_name);
         return threadname;
     }
-    len = snprintf(NULL, 0, "%s/%d/task/%d/stat", PROC_BASE, pid, tid);
-    if (len < 0)
-        exit(2);
-    len++;
-    path = malloc(len);
-    if (path == NULL)
-        exit(2);
-    nbytes = snprintf(path, len, "%s/%d/task/%d/stat", PROC_BASE, pid, tid);
-    if (nbytes < 0 || nbytes >= len)
-        perror("get_threadname: snprintf");
-    if ( (file = fopen(path, "r")) != NULL) {
-        if (fgets(readbuf, BUFSIZ, file) != NULL) {
-            if ((thread_comm = strchr(readbuf, '('))
-                && (endcomm = strrchr(thread_comm, ')'))) {
-                ++thread_comm;
-                *endcomm = '\0';
-                sprintf(threadname, THREAD_FORMAT, COMM_LEN, thread_comm);
-                (void) fclose(file);
-                free(path);
-                return threadname;
-            }
-        }
-        fclose(file);
-    }
-    free(path);
 
-    /* Fall back to old method */
+    /* Unnamed threads, like on Linux, show the process name */
     sprintf(threadname, THREAD_FORMAT, COMM_LEN, comm);
     return threadname;
 }
 
+static int compare_pid(const void *a, const void *b)
+{
+    pid_t pa = ((const struct kinfo_proc *) a)->kp_proc.p_pid;
+    pid_t pb = ((const struct kinfo_proc *) b)->kp_proc.p_pid;
+
+    return (pa > pb) - (pa < pb);
+}
+
 /*
- * read_proc now uses a similar method as procps for finding the process
- * name in the /proc filesystem. My thanks to Albert and procps authors.
+ * Snapshot of every process, from sysctl(KERN_PROC_ALL), sorted by PID:
+ * siblings with the same name keep the order they are added in, and on
+ * Linux that is /proc's PID order.
+ */
+static struct kinfo_proc *get_proc_table(size_t *count)
+{
+    int mib[3] = { CTL_KERN, KERN_PROC, KERN_PROC_ALL };
+    struct kinfo_proc *procs = NULL;
+    size_t size;
+    int tries;
+
+    for (tries = 0; tries < 10; tries++) {
+        if (sysctl(mib, 3, NULL, &size, NULL, 0) < 0)
+            err(EXIT_FAILURE, "sysctl(KERN_PROC_ALL)");
+
+        size += size / 8;        /* room for processes started meanwhile */
+        if (!(procs = realloc(procs, size))) {
+            perror("realloc");
+            exit(1);
+        }
+
+        if (sysctl(mib, 3, procs, &size, NULL, 0) == 0) {
+            *count = size / sizeof(*procs);
+            qsort(procs, *count, sizeof(*procs), compare_pid);
+            return procs;
+        }
+        if (errno != ENOMEM)
+            err(EXIT_FAILURE, "sysctl(KERN_PROC_ALL)");
+    }
+    errx(EXIT_FAILURE, "sysctl(KERN_PROC_ALL): process table keeps growing");
+}
+
+/*
+ * proc_name() gives a name of up to 2*MAXCOMLEN-1 characters, but only
+ * for our own processes (or as root); otherwise p_comm is all we get, cut
+ * at MAXCOMLEN. When the name may have been cut and it is a prefix of the
+ * executable's name, use the executable's name instead.
+ */
+static void get_comm(const struct kinfo_proc *kp, char *comm, size_t size)
+{
+    char path[PROC_PIDPATHINFO_MAXSIZE];
+    const char *base;
+    pid_t pid = kp->kp_proc.p_pid;
+
+    if (proc_name(pid, comm, size) <= 0)
+        strlcpy(comm, kp->kp_proc.p_comm, size);
+    if (strlen(comm) < MAXCOMLEN)
+        return;
+
+    if (proc_pidpath(pid, path, sizeof path) <= 0)
+        return;
+    base = strrchr(path, '/');
+    base = base ? base + 1 : path;
+    if (!strncmp(base, comm, strlen(comm)))
+        strlcpy(comm, base, size);
+}
+
+/*
+ * Copy a process's arguments into buffer in the /proc/PID/cmdline layout
+ * ("argv0\0argv1\0...\0"), at most buffer_size bytes, like read(2) would.
+ * KERN_PROCARGS2 holds argc, the exec path and padding, then argv, then
+ * the environment. Returns the byte count, or -1 if the arguments can't
+ * be read: another user's process when not root, or one that is gone.
+ */
+static int read_cmdline(pid_t pid, char *buffer, size_t buffer_size)
+{
+    static char *procargs = NULL;
+    static size_t argmax = 0;
+    int mib[3] = { CTL_KERN, KERN_PROCARGS2, pid };
+    char *p, *end, *start;
+    size_t size, len;
+    int argc, i;
+
+    if (!procargs) {
+        int argmax_mib[2] = { CTL_KERN, KERN_ARGMAX };
+        int value;
+
+        size = sizeof value;
+        if (sysctl(argmax_mib, 2, &value, &size, NULL, 0) < 0)
+            err(EXIT_FAILURE, "sysctl(KERN_ARGMAX)");
+        argmax = (size_t) value;
+        if (!(procargs = malloc(argmax))) {
+            perror("malloc");
+            exit(1);
+        }
+    }
+
+    size = argmax;
+    if (sysctl(mib, 3, procargs, &size, NULL, 0) < 0 || size < sizeof argc)
+        return -1;
+
+    memcpy(&argc, procargs, sizeof argc);
+    end = procargs + size;
+    p = procargs + sizeof argc;
+
+    p += strnlen(p, end - p);        /* exec path */
+    while (p < end && *p == '\0')    /* padding */
+        p++;
+
+    start = p;
+    for (i = 0; i < argc && p < end; i++)
+        p += strnlen(p, end - p) + 1;
+    if (p > end)
+        p = end;
+
+    len = p - start;
+    if (len > buffer_size)
+        len = buffer_size;
+    memcpy(buffer, start, len);
+    return (int) len;
+}
+
+/*
+ * Add a process's threads as {name} children. Listing them is only
+ * allowed for our own processes (or as root), so others show none.
+ */
+static void add_threads(PROC *process, const char *comm)
+{
+    static uint64_t *tids = NULL;
+    static size_t tids_capacity = 0;
+    int bytes, n, i;
+
+    if (!tids_capacity) {
+        tids_capacity = 256;
+        if (!(tids = malloc(tids_capacity * sizeof(*tids)))) {
+            perror("malloc");
+            exit(1);
+        }
+    }
+
+    for (;;) {
+        bytes = proc_pidinfo(process->pid, PROC_PIDLISTTHREADIDS, 0, tids,
+                             (int) (tids_capacity * sizeof(*tids)));
+        if (bytes <= 0)
+            return;
+        if ((size_t) bytes < tids_capacity * sizeof(*tids))
+            break;
+
+        tids_capacity *= 2;
+        if (!(tids = realloc(tids, tids_capacity * sizeof(*tids)))) {
+            perror("realloc");
+            exit(1);
+        }
+    }
+
+    /* tids[0] is the main thread, which is the process itself */
+    n = bytes / (int) sizeof(*tids);
+    for (i = 1; i < n; i++) {
+        char *threadname;
+
+        threadname = get_threadname(process->pid, tids[i], comm);
+        add_thread(process, threadname, tids[i]);
+        free(threadname);
+    }
+}
+
+/*
+ * Build the process list from a sysctl(KERN_PROC_ALL) snapshot. The
+ * argument and path buffers are cut at the output width, as upstream.
  */
 static void read_proc(const pid_t root_pid)
 {
-  DIR *dir;
-  struct dirent *de;
-  struct stat st;
-  char *comm;
-  char path[PROCPATHLEN];
-  char *buffer, *buffer2;
+  struct kinfo_proc *procs;
+  size_t count, n;
+  char comm[COMM_LEN + 1];
+  char path[PROC_PIDPATHINFO_MAXSIZE];
+  char *buffer, *buffer2, *args;
   size_t buffer_size;
-  char readbuf[BUFSIZ + 1];
-  char *tmpptr, *endptr;
   pid_t pid, ppid, pgid;
-  int fd, size, lnksize;
-  int empty;
-  unsigned long long proc_stt_jf = 0;
-  double process_age_sec = 0;
+  uid_t uid;
+  int size, lnksize;
+  double process_age_sec;
+  PROC *this;
 
   if (trunc)
     buffer_size = output_width + 1;
@@ -1171,136 +1008,62 @@ static void read_proc(const pid_t root_pid)
     perror("malloc");
     exit(1);
   }
-  if (!(dir = opendir(PROC_BASE))) {
-    perror(PROC_BASE);
+
+  procs = get_proc_table(&count);
+  if (count == 0) {
+    fprintf(stderr, _("No processes found.\n"));
     exit(1);
   }
-  empty = 1;
-    while ((de = readdir(dir)) != NULL) {
-        int pidfd;
-        pid = (pid_t) strtol(de->d_name, &endptr, 10);
-        if (endptr == de->d_name || endptr[0] != '\0')
-            continue; // Not a number/pid
-        if (snprintf(path, PROCPATHLEN-1, "%s/%s", PROC_BASE, de->d_name) < 0)
-            err(EXIT_FAILURE, "readproc: snprintf");
-        if ((pidfd = open(path, O_RDONLY|O_DIRECTORY)) < 0)
-            continue;
-        if (fstat(pidfd, &st) < 0) {
-            close(pidfd);
-            continue;
-        }
-        if ((fd = openat(pidfd, "stat", O_RDONLY)) < 0) {
-            close(pidfd);
-            continue;
-        }
-        empty = 0;
-        if ((size = read(fd, readbuf, BUFSIZ)) < 0) {
-            close(pidfd);
-            close(fd);
-            continue;
-        }
-        readbuf[size] = '\0';
-        /* commands may have spaces or ) in them.
-         * so don't trust anything from the ( to the last ) */
-        if ((comm = strchr(readbuf, '('))
-                && (tmpptr = strrchr(comm, ')'))) {
-            ++comm;
-            *tmpptr = 0;
-            /* We now have readbuf with pid and cmd, and tmpptr+2
-             * with the rest */
-            /*printf("tmpptr: %s\n", tmpptr+2); */
-            if (sscanf(tmpptr + 2, "%*c %d %d %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %Lu",
-                &ppid, &pgid, &proc_stt_jf) == 3) {
 
-	        process_age_sec = process_age(proc_stt_jf);
-                /* handle process threads */
-                if (! hide_threads) {
-                    int taskfd;
-                    DIR *taskdir;
-                    struct dirent *dt;
+  for (n = 0; n < count; n++) {
+    const struct kinfo_proc *kp = &procs[n];
 
-                    /* fdopendir() uses taskfd for its own purposes
-                     * Do not use taskfd after calling it!
-                     */
-                    if ( (taskfd = openat(pidfd, "task", O_RDONLY | O_DIRECTORY)) >= 0
-                            && (taskdir = fdopendir(taskfd)) != NULL) {
-                        while ((dt = readdir(taskdir)) != NULL) {
-                            int tid;
-                            tid = (pid_t) strtol(dt->d_name, &endptr, 10);
-                            if (endptr != dt->d_name && endptr[0] == '\0') {
-                                if (tid != pid) {
-                                    char *threadname;
-                                    threadname = get_threadname(pid, tid, comm);
-                                    if (print_args)
-                                        add_proc(threadname, tid, pid, pgid, st.st_uid,
-                                                threadname, strlen (threadname) + 1, 1,
-                                                process_age_sec, NULL, 0);
-                                    else
-                                        add_proc(threadname, tid, pid, pgid, st.st_uid,
-                                                NULL, 0, 1,
-                                                process_age_sec, NULL, 0);
-                                    free(threadname);
-                                }
-                            }
-                        }
-                        (void) closedir(taskdir);
-                    }
-                }
-                /* handle process */
-                if (print_args) {
-                    if ((fd = openat(pidfd, "cmdline", O_RDONLY)) < 0) {
-                        /* If this fails then the process is gone.  If a PID
-                         * was specified on the command-line then we might
-                         * not even be interested in the current process.
-		         * There's no sensible way of dealing with this race
-		         * so we might as well behave as if the current
-		         * process did not exist.  */
-                        close(pidfd);
-                        continue;
-                    }
-                    if ((size = read(fd, buffer, buffer_size)) < 0) {
-                        /* As above. */
-                        close(fd);
-                        close(pidfd);
-                        continue;
-                    }
-                    close(fd);
-                    /* If we have read the maximum screen length of args,
-                     * bring it back by one to stop overflow */
-                    if (size >= (int)buffer_size)
-                        size--;
-                    if (size)
-                        buffer[size++] = 0;
-                }
-                if (show_paths) {
-                    if ( (lnksize = readlinkat(pidfd, "exe", buffer2, buffer_size)) < 0) {
-                        /* It's okay if this fails: not all processes
-                         * have something readable here. */
-                        lnksize = 0;
-                    } else {
-                        /* As above. */
-                        if (lnksize >= (int)buffer_size)
-                            lnksize--;
-                        buffer2[lnksize++] = 0;
-                    }
-                }
-                add_proc(comm, pid, ppid, pgid, st.st_uid,
-                        buffer, size, 0, process_age_sec,
-                        lnksize ? buffer2 : NULL, lnksize);
-            }
-        }
-        close(pidfd);
-    } // while
-  (void) closedir(dir);
+    pid = kp->kp_proc.p_pid;
+    ppid = kp->kp_eproc.e_ppid;
+    pgid = kp->kp_eproc.e_pgid;
+    uid = kp->kp_eproc.e_ucred.cr_uid;
+    process_age_sec = process_age(&kp->kp_proc.p_starttime);
+    get_comm(kp, comm, sizeof comm);
+
+    /* Unreadable arguments show just the name, not "(name)", which
+     * psmisc keeps for processes whose argument list is empty. */
+    args = NULL;
+    size = 0;
+    if (print_args && (size = read_cmdline(pid, buffer, buffer_size)) >= 0) {
+      /* If we have read the maximum screen length of args,
+       * bring it back by one to stop overflow */
+      if (size >= (int)buffer_size)
+        size--;
+      if (size)
+        buffer[size++] = 0;
+      args = buffer;
+    } else {
+      size = 0;
+    }
+
+    lnksize = 0;
+    if (show_paths && (lnksize = proc_pidpath(pid, path, sizeof path)) > 0) {
+      /* As above. */
+      if (lnksize >= (int)buffer_size)
+        lnksize = (int)buffer_size - 1;
+      memcpy(buffer2, path, (size_t) lnksize);
+      buffer2[lnksize++] = 0;
+    } else {
+      lnksize = 0;
+    }
+
+    this = add_proc(comm, pid, ppid, pgid, uid, args, size, 0,
+                    process_age_sec, lnksize ? buffer2 : NULL, lnksize);
+    if (!hide_threads)
+      add_threads(this, comm);
+  }
+
+  free(procs);
   fix_orphans(root_pid);
   if (print_args)
     free(buffer);
   if (show_paths)
     free(buffer2);
-  if (empty) {
-    fprintf(stderr, _("%s is empty (not mounted ?)\n"), PROC_BASE);
-    exit(1);
-  }
 }
 
 
@@ -1318,7 +1081,7 @@ static void fix_orphans(const pid_t root_pid)
         root = new_proc("?", root_pid, 0);
     }
     for (walk = list; walk; walk = walk->next) {
-        if (walk->pid == 1 || walk->pid == 0 || walk->pid == KTHREADD_PID)
+        if (walk->pid == 1 || walk->pid == 0)
             continue;
         if (walk->parent == NULL) {
             add_child(root, walk);
@@ -1331,7 +1094,7 @@ static void fix_orphans(const pid_t root_pid)
 static void usage(void)
 {
     fprintf(stderr, _(
-             "Usage: pstree [-acglpsStTuZ] [ -h | -H PID ] [ -n | -N type ]\n"
+             "Usage: pstree [-acglpPstTu] [ -h | -H PID ] [ -n ]\n"
              "              [ -A | -G | -U ] [ PID | USER ]\n"
              "   or: pstree -V\n"));
     fprintf(stderr, _(
@@ -1351,17 +1114,12 @@ static void usage(void)
              "  -h, --highlight-all highlight current process and its ancestors\n"
              "  -H PID, --highlight-pid=PID\n"
              "                      highlight this process and its ancestors\n"
-             "  -k, --kthreads      show kernel threads\n"
              "  -l, --long          don't truncate long lines\n"));
     fprintf(stderr, _(
              "  -n, --numeric-sort  sort output by PID\n"
-             "  -N TYPE, --ns-sort=TYPE\n"
-             "                      sort output by this namespace type\n"
-             "                              (cgroup, ipc, mnt, net, pid, time, user, uts)\n"
              "  -p, --show-pids     show PIDs; implies -c\n"));
     fprintf(stderr, _(
              "  -s, --show-parents  show parents of the selected process\n"
-             "  -S, --ns-changes    show namespace transitions\n"
              "  -t, --thread-names  show full thread names\n"
              "  -T, --hide-threads  hide threads, show only processes\n"));
     fprintf(stderr, _(
@@ -1369,19 +1127,16 @@ static void usage(void)
              "  -U, --unicode       use UTF-8 (Unicode) line drawing characters\n"
              "  -V, --version       display version information\n"));
     fprintf(stderr, _(
-             "  -Z, --security-context\n"
-             "                      show security attributes\n"));
-    fprintf(stderr, _(
              "  -P, --show-paths    show full path to the selected process\n"));
     fprintf(stderr, _("\n"
-              "  PID    start at this PID; default is 1 (init)\n"
+              "  PID    start at this PID; default is 1 (launchd)\n"
               "  USER   show only trees rooted at processes of this user\n\n"));
     exit(1);
 }
 
 void print_version()
 {
-    fprintf(stderr, _("pstree (PSmisc) %s\n"), VERSION);
+    fprintf(stderr, _("pstree (PSmisc) %s, macOS port\n"), VERSION);
     fprintf(stderr,
             _
             ("Copyright (C) 1993-2024 Werner Almesberger and Craig Small\n\n"));
@@ -1397,12 +1152,10 @@ int main(int argc, char **argv)
 {
     PROC *current;
     const struct passwd *pw;
-    struct ns_entry *nsroot = NULL;
     pid_t pid, highlight, root_pid;
     char termcap_area[1024];
     char *termname, *endptr;
     int c, pid_set = 0;
-    enum ns_type nsid = NUM_NS;
 
     struct option options[] = {
         {"arguments", 0, NULL, 'a'},
@@ -1412,37 +1165,33 @@ int main(int argc, char **argv)
         {"vt100", 0, NULL, 'G'},
         {"highlight-all", 0, NULL, 'h'},
         {"highlight-pid", 1, NULL, 'H'},
-        {"kthreads", 0, NULL, 'k'},
         {"long", 0, NULL, 'l'},
         {"numeric-sort", 0, NULL, 'n'},
-        {"ns-sort", 1, NULL, 'N' },
         {"show-pids", 0, NULL, 'p'},
         {"show-pgids", 0, NULL, 'g'},
         {"show-parents", 0, NULL, 's'},
-        {"ns-changes", 0, NULL, 'S' },
         {"thread-names", 0, NULL, 't'},
         {"hide-threads", 0, NULL, 'T'},
         {"uid-changes", 0, NULL, 'u'},
         {"unicode", 0, NULL, 'U'},
         {"version", 0, NULL, 'V'},
-        {"security-context", 0, NULL, 'Z'},
         {"show-paths", 0, NULL, 'P'},
         { 0, 0, 0, 0 }
     };
 
     output_width = get_output_width();
-    root_pid = find_root_pid();
+    root_pid = DEFAULT_ROOT_PID;
     pid = root_pid;
     highlight = 0;
     pw = NULL;
 
-#ifdef ENABLE_NLS
     setlocale(LC_ALL, "");
+#ifdef ENABLE_NLS
     bindtextdomain(PACKAGE, LOCALEDIR);
     textdomain(PACKAGE);
 #endif
 
-    if (!strcmp(__progname, "pstree.x11"))
+    if (!strcmp(getprogname(), "pstree.x11"))
         wait_end = 1;
 
     /*
@@ -1471,7 +1220,7 @@ int main(int argc, char **argv)
     }
 
     while ((c =
-            getopt_long(argc, argv, "aAcC:GhH:nN:pgklsStTuUVZP", options,
+            getopt_long(argc, argv, "aAcC:GhH:npglstTuUVP", options,
                         NULL)) != -1)
         switch (c) {
         case 'a':
@@ -1514,25 +1263,11 @@ int main(int argc, char **argv)
             if (!(highlight = atoi(optarg)))
                 usage();
             break;
-        case 'k':
-            kthreads = 1;
-            break;
         case 'l':
             trunc = 0;
             break;
         case 'n':
             by_pid = 1;
-            break;
-        case 'N':
-            nsid = get_ns_id(optarg);
-            if (nsid == NUM_NS)
-                 usage();
-            if (verify_ns(nsid)) {
-                 fprintf(stderr,
-                         _("procfs file for %s namespace not available\n"),
-                         optarg);
-                 return 1;
-            }
             break;
         case 'p':
             pids = 1;
@@ -1543,9 +1278,6 @@ int main(int argc, char **argv)
             break;
         case 's':
             show_parents = 1;
-            break;
-        case 'S':
-            ns_change = 1;
             break;
         case 't':
             thread_names = 1;
@@ -1562,9 +1294,6 @@ int main(int argc, char **argv)
         case 'V':
             print_version();
             return 0;
-        case 'Z':
-            show_scontext = 1;
-            break;
         case 'P':
             show_paths = 1;
             break;
@@ -1602,13 +1331,8 @@ int main(int argc, char **argv)
       pid = root_pid;
     }
 
-    if (nsid != NUM_NS) {
-        sort_by_namespace(NULL, nsid, &nsroot);
-        dump_by_namespace(nsroot);
-    } else if (!pw) {
+    if (!pw) {
         dump_tree(find_proc(pid), 0, 1, 1, 1, 0, 0);
-        if (kthreads)
-            dump_tree(find_proc(KTHREADD_PID), 0, 1, 1, 1, 0, 0);
     } else {
         dump_by_user(find_proc(root_pid), pw->pw_uid);
         if (!dumped) {
@@ -1618,7 +1342,6 @@ int main(int argc, char **argv)
     }
     free_buffers();
     free_proc();
-    free_namespace(&nsroot);
     if (wait_end == 1) {
         fprintf(stderr, _("Press return to close\n"));
         (void) getchar();

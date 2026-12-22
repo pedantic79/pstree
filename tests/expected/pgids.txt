@@ -1,0 +1,3 @@
+bash(N)-+-bash(N)---N*[sleep(N)]
+           |-N*[bash(N)---sleep(N)]
+           `-N*[sleep(N)]
