@@ -155,8 +155,8 @@ output goes to a terminal and the locale's character set is UTF-8.
 Display version information.
 .TP
 \fB\-x\fR, \fB\-\-hide\-apple\fR
-Hide Apple's own services, agents and apps, the hundreds of processes
-macOS starts at boot and login.  A process is Apple's when its
+Hide Apple's own services and agents, the hundreds of processes macOS
+starts at boot and login.  A process is Apple's when its
 executable is in a directory that System Integrity Protection reserves
 for macOS:
 .IR /System/ ,
@@ -169,6 +169,12 @@ or
 and
 .I /usr/bin
 are not included, because the shells and tools you run live there.
+Apps you open, Apple's included (Safari, Finder, Mail), are not hidden
+either: any process macOS lists as a regular app, one in the Dock and
+the Command\-Tab switcher, counts as yours.  Without a login session,
+as over
+.BR ssh ,
+macOS may list no apps, and Apple's apps are then hidden.
 .IP
 Only subtrees made up entirely of Apple's processes are hidden.  An
 Apple process stays when something below it is not Apple's, so the path

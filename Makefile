@@ -12,10 +12,10 @@ CC     ?= cc
 CFLAGS ?= -O2 -g
 CFLAGS += -std=gnu99 -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare
 CPPFLAGS += -DVERSION='"$(VERSION)"'
-LDLIBS  = -lncurses
+LDLIBS  = -lncurses -framework AppKit
 
-pstree: pstree.c comm.h i18n.h
-	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ pstree.c $(LDLIBS)
+pstree: pstree.c apps.m apps.h comm.h i18n.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ pstree.c apps.m $(LDLIBS)
 
 test: pstree
 	./tests/run.sh ./pstree

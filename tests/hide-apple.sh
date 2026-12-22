@@ -1,8 +1,9 @@
 #!/bin/bash
 # Check -x (--hide-apple). psmisc has no such option, so these checks
 # don't use tests/expected/ except to show that -x leaves a tree with no
-# Apple processes alone. The rest run on the live system: launchd and
-# configd are on every Mac, and the test makes its own small tree.
+# Apple processes alone. The rest run on the live system: launchd,
+# configd, Finder and the Dock are on every Mac with someone logged in,
+# and the test makes its own small tree.
 #
 #   tests/hide-apple.sh ./pstree
 
@@ -75,6 +76,15 @@ check configd-hidden "no" \
 check asked-for-apple-pid "configd" "$("$pstree" -x "$configd")"
 check asked-for-apple-pid-parents "launchd---configd" \
     "$("$pstree" -x -s -A "$configd")"
+
+# Apps people open stay, even Apple's own; Apple's menu bar agents don't.
+# Finder and the Dock run whenever someone is logged in.
+finder=$(pgrep -x Finder | head -1)
+dock=$(pgrep -x Dock | head -1)
+check apple-app-shown "yes" \
+    "$(grep -q "Finder($finder)" <<< "$full" && echo yes)"
+check apple-agent-hidden "no" \
+    "$(grep -q "Dock($dock)" <<< "$full" && echo yes || echo no)"
 
 plain=$("$pstree" -A -T | wc -l)
 hidden=$("$pstree" -x -A -T | wc -l)

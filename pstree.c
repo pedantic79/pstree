@@ -54,6 +54,7 @@
 
 #include "i18n.h"
 #include "comm.h"
+#include "apps.h"
 
 /* Private flavor (xnu bsd/sys/proc_info_private.h): 64-bit thread IDs */
 #ifndef PROC_PIDLISTTHREADIDS
@@ -930,9 +931,10 @@ static int read_cmdline(pid_t pid, char *buffer, size_t buffer_size)
  * --hide-apple: Apple's processes are those whose executable is in a
  * SIP-protected directory that only macOS writes to. /bin and /usr/bin
  * are left out: they hold the shells and tools people run themselves.
- * /System/ also covers the cryptexes in /System/Volumes/Preboot. A
- * process whose path can't be read is not Apple's, except kernel_task
- * (PID 0), which has no executable.
+ * /System/ also covers the cryptexes in /System/Volumes/Preboot. Apps
+ * people open (regular apps, see apps.m) are theirs, even Safari or
+ * Finder. A process whose path can't be read is not Apple's, except
+ * kernel_task (PID 0), which has no executable.
  */
 static int is_apple(pid_t pid)
 {
@@ -949,7 +951,7 @@ static int is_apple(pid_t pid)
 
     for (i = 0; i < sizeof prefixes / sizeof *prefixes; i++)
         if (!strncmp(path, prefixes[i], strlen(prefixes[i])))
-            return 1;
+            return !is_regular_app(pid);
     return 0;
 }
 

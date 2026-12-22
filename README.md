@@ -47,6 +47,7 @@ launchd's children. `pstree -x` (`--hide-apple`) leaves them out:
 $ pstree -x
 launchd─┬─Google Chrome─┬─...
         │               └─50*[{Google Chrome}]
+        ├─Safari───12*[{Safari}]
         ├─Terminal─┬─login───zsh───pstree
         │          └─6*[{Terminal}]
         └─ssh-agent
@@ -56,10 +57,13 @@ A process is Apple's when its executable is in a directory that System
 Integrity Protection reserves for macOS: `/System/` (which also covers
 Safari's cryptexes), `/Library/Apple/`, `/usr/libexec/`, `/usr/sbin/` and
 `/sbin/`. `/bin` and `/usr/bin` are left out, since shells, `ssh` and `git`
-run from there. Only subtrees made of nothing but Apple's processes are
-hidden: Apple's processes stay on the path down to anything else (so
-`launchd───Terminal───login───zsh` stays), and below anything else (so a
-`ping` or `lsof` you run stays). The PID you ask for is always shown.
+run from there. Apps you open count as yours even when they are Apple's: any
+process macOS lists as a regular app, one in the Dock and the ⌘-Tab
+switcher, stays (`apps.m` asks AppKit for the list). Apple's menu bar items
+and background agents don't. Only subtrees made of nothing but Apple's
+processes are hidden: Apple's processes stay on the path down to anything
+else (so `launchd───Terminal───login───zsh` stays), and below anything else
+(so a `ping` or `lsof` you run stays). The PID you ask for is always shown.
 
 psmisc has no such option. `tests/hide-apple.sh` tests it: it reruns
 psmisc's cases with `-x`, which must not change them, and checks the
