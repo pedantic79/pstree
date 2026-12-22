@@ -65,7 +65,15 @@ processes are hidden: Apple's processes stay on the path down to anything
 else (so `launchd───Terminal───login───zsh` stays), and below anything else
 (so a `ping` or `lsof` you run stays). The PID you ask for is always shown.
 
-psmisc has no such option. `tests/hide-apple.sh` tests it: it reruns
+To hide them by default, use an alias. `-X` (`--show-apple`) cancels an
+earlier `-x`, so it brings back the full tree:
+
+```
+$ alias pstree='pstree -x'
+$ pstree -X
+```
+
+psmisc has neither option. `tests/hide-apple.sh` tests them: it reruns
 psmisc's cases with `-x`, which must not change them, and checks the
 hiding on the live system.
 

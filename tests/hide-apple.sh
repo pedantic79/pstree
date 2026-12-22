@@ -1,5 +1,6 @@
 #!/bin/bash
-# Check -x (--hide-apple). psmisc has no such option, so these checks
+# Check -x (--hide-apple) and -X (--show-apple), which cancels it.
+# psmisc has neither option, so these checks
 # don't use tests/expected/ except to show that -x leaves a tree with no
 # Apple processes alone. The rest run on the live system: launchd,
 # configd, Finder and the Dock are on every Mac with someone logged in,
@@ -76,6 +77,16 @@ check configd-hidden "no" \
 check asked-for-apple-pid "configd" "$("$pstree" -x "$configd")"
 check asked-for-apple-pid-parents "launchd---configd" \
     "$("$pstree" -x -s -A "$configd")"
+
+# -X cancels an earlier -x, as from an alias; the last one given wins.
+check show-apple-cancels "yes" \
+    "$("$pstree" -x -X -p -l -A -T | grep -q "configd($configd)" && echo yes)"
+check show-apple-long-option "yes" \
+    "$("$pstree" --hide-apple --show-apple -p -l -A -T |
+        grep -q "configd($configd)" && echo yes)"
+check hide-apple-after-show "no" \
+    "$("$pstree" -X -x -p -l -A -T |
+        grep -q "configd($configd)" && echo yes || echo no)"
 
 # Apps people open stay, even Apple's own; Apple's menu bar agents don't.
 # Finder and the Dock run whenever someone is logged in.

@@ -1167,7 +1167,7 @@ static void fix_orphans(const pid_t root_pid)
 static void usage(void)
 {
     fprintf(stderr, _(
-             "Usage: pstree [-acglpPstTux] [ -h | -H PID ] [ -n ]\n"
+             "Usage: pstree [-acglpPstTuxX] [ -h | -H PID ] [ -n ]\n"
              "              [ -A | -G | -U ] [ PID | USER ]\n"
              "   or: pstree -V\n"));
     fprintf(stderr, _(
@@ -1202,7 +1202,8 @@ static void usage(void)
     fprintf(stderr, _(
              "  -P, --show-paths    show full path to the selected process\n"));
     fprintf(stderr, _(
-             "  -x, --hide-apple    hide subtrees made of only Apple's processes\n"));
+             "  -x, --hide-apple    hide subtrees made of only Apple's processes\n"
+             "  -X, --show-apple    show Apple's processes; cancels an earlier -x\n"));
     fprintf(stderr, _("\n"
               "  PID    start at this PID; default is 1 (launchd)\n"
               "  USER   show only trees rooted at processes of this user\n\n"));
@@ -1252,6 +1253,7 @@ int main(int argc, char **argv)
         {"version", 0, NULL, 'V'},
         {"show-paths", 0, NULL, 'P'},
         {"hide-apple", 0, NULL, 'x'},
+        {"show-apple", 0, NULL, 'X'},
         { 0, 0, 0, 0 }
     };
 
@@ -1296,7 +1298,7 @@ int main(int argc, char **argv)
     }
 
     while ((c =
-            getopt_long(argc, argv, "aAcC:GhH:npglstTuUVPx", options,
+            getopt_long(argc, argv, "aAcC:GhH:npglstTuUVPxX", options,
                         NULL)) != -1)
         switch (c) {
         case 'a':
@@ -1375,6 +1377,9 @@ int main(int argc, char **argv)
             break;
         case 'x':
             hide_apple = 1;
+            break;
+        case 'X':
+            hide_apple = 0;
             break;
         default:
             usage();
