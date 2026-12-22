@@ -1,8 +1,9 @@
 # pstree for macOS
 
-psmisc's `pstree`, ported to macOS. The tree drawing, compaction and options
-are psmisc's own code; only the part that reads processes was rewritten, to
-use `sysctl(3)` and libproc instead of Linux's `/proc`.
+[psmisc](https://gitlab.com/psmisc/psmisc)'s `pstree`, ported to macOS. The
+tree drawing, compaction and options are psmisc's own code; only the part that
+reads processes was rewritten, to use `sysctl(3)` and libproc instead of
+Linux's `/proc`.
 
 ```
 $ pstree 89957
