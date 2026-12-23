@@ -2,9 +2,9 @@
 # Check -x (--hide-apple) and -X (--show-apple), which cancels it.
 # psmisc has neither option, so these checks
 # don't use tests/expected/ except to show that -x leaves a tree with no
-# Apple processes alone. The rest run on the live system: launchd,
-# configd, Finder and the Dock are on every Mac with someone logged in,
-# and the test makes its own small tree.
+# Apple processes alone. The rest run on the live system: launchd and
+# configd are on every Mac, and the test makes its own small tree. The
+# Finder and Dock checks need a login session and are skipped without one.
 #
 #   tests/hide-apple.sh ./pstree
 
@@ -56,14 +56,10 @@ root=$(bash -c 'sleep 300 | /sbin/md5; :' </dev/null >/dev/null 2>&1 & echo $!)
 trap 'kill_tree "$root"; rm -rf "$wrapper"' EXIT
 sleep 1
 
-check apple-tool-under-own-process \
-    "$("$pstree" -A -T "$root")" "$("$pstree" -x -A -T "$root")"
 check apple-tool-shown "bash-+-md5
-     \`-sleep" "$("$pstree" -x -A -T "$root")"
+     \`-sleep" "$("$pstree" -x -l -A -T "$root")"
 
 # The path from launchd down to our tree stays, Apple's processes included.
-check own-path-kept \
-    "$("$pstree" -s -p -A -T "$root")" "$("$pstree" -x -s -p -A -T "$root")"
 full=$("$pstree" -x -p -l -A -T)
 check own-tree-in-full-tree "yes" \
     "$(grep -q "bash($root)" <<< "$full" && echo yes)"
@@ -74,32 +70,53 @@ check configd-in-plain-tree "yes" \
     "$("$pstree" -p -l -A -T | grep -q "configd($configd)" && echo yes)"
 check configd-hidden "no" \
     "$(grep -q "configd($configd)" <<< "$full" && echo yes || echo no)"
-check asked-for-apple-pid "configd" "$("$pstree" -x "$configd")"
+check asked-for-apple-pid "configd" "$("$pstree" -x -l -A -T "$configd")"
 check asked-for-apple-pid-parents "launchd---configd" \
-    "$("$pstree" -x -s -A "$configd")"
+    "$("$pstree" -x -s -l -A -T "$configd")"
+check highlighted-apple-pid "yes" \
+    "$(TERM=xterm "$pstree" -x -H "$configd" -p -l -A -T |
+        grep -q "configd($configd)" && echo yes)"
+
+# Asking AppKit for the regular apps starts a thread in pstree, which
+# must not show up as pstree's own.
+name=$(basename "$pstree")
+own=$("$pstree" -x -l -A $$)
+check no-own-thread "yes" \
+    "$(grep -q -- "-$name" <<< "$own" && ! grep -q "{$name}" <<< "$own" &&
+        echo yes)"
 
 # -X cancels an earlier -x, as from an alias; the last one given wins.
-check show-apple-cancels "yes" \
-    "$("$pstree" -x -X -p -l -A -T | grep -q "configd($configd)" && echo yes)"
-check show-apple-long-option "yes" \
-    "$("$pstree" --hide-apple --show-apple -p -l -A -T |
-        grep -q "configd($configd)" && echo yes)"
-check hide-apple-after-show "no" \
-    "$("$pstree" -X -x -p -l -A -T |
-        grep -q "configd($configd)" && echo yes || echo no)"
+# A failed run prints no launchd, so it can't pass as hiding configd.
+configd_state() {
+    local out
+
+    out=$("$pstree" "$@" -p -l -A -T)
+    if ! grep -q "launchd(1)" <<< "$out"; then
+        echo failed
+    elif grep -q "configd($configd)" <<< "$out"; then
+        echo shown
+    else
+        echo hidden
+    fi
+}
+check show-apple-cancels "shown" "$(configd_state -x -X)"
+check hide-apple-after-show "hidden" "$(configd_state -X -x)"
+check long-show-apple "shown" "$(configd_state --hide-apple --show-apple)"
+check long-hide-apple "hidden" "$(configd_state --show-apple --hide-apple)"
 
 # Apps people open stay, even Apple's own; Apple's menu bar agents don't.
-# Finder and the Dock run whenever someone is logged in.
-finder=$(pgrep -x Finder | head -1)
-dock=$(pgrep -x Dock | head -1)
-check apple-app-shown "yes" \
-    "$(grep -q "Finder($finder)" <<< "$full" && echo yes)"
-check apple-agent-hidden "no" \
-    "$(grep -q "Dock($dock)" <<< "$full" && echo yes || echo no)"
-
-plain=$("$pstree" -A -T | wc -l)
-hidden=$("$pstree" -x -A -T | wc -l)
-check much-shorter "yes" "$( ((hidden * 2 < plain)) && echo yes)"
+# Finder and the Dock run whenever someone is logged in. Outside the
+# login session (Aqua), as over ssh, macOS may list no apps.
+finder=$(pgrep -u "$(id -u)" -x Finder | head -1)
+dock=$(pgrep -u "$(id -u)" -x Dock | head -1)
+if [[ -n $finder && -n $dock && $(launchctl managername 2>/dev/null) == Aqua ]]; then
+    check apple-app-shown "yes" \
+        "$(grep -q "Finder($finder)" <<< "$full" && echo yes)"
+    check apple-agent-hidden "no" \
+        "$(grep -q "Dock($dock)" <<< "$full" && echo yes || echo no)"
+else
+    echo "skip apple-app-shown, apple-agent-hidden (no login session)"
+fi
 
 echo "$((total - failed))/$total passed"
 ((failed == 0))

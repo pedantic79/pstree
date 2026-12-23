@@ -159,7 +159,9 @@ Hide Apple's own services and agents, the hundreds of processes macOS
 starts at boot and login.  A process is Apple's when its
 executable is in a directory that System Integrity Protection reserves
 for macOS:
-.IR /System/ ,
+.I /System/
+(except the writable Data volume,
+.IR /System/Volumes/Data/ ),
 .IR /Library/Apple/ ,
 .IR /usr/libexec/ ,
 .I /usr/sbin/
@@ -190,6 +192,8 @@ or
 remain.  Threads are shown or hidden with their process.  The process
 named by
 .I pid
+or by
+.B \-H
 is always shown.  This option is specific to the macOS port.
 .TP
 \fB\-X\fR, \fB\-\-show\-apple\fR

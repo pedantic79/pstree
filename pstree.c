@@ -105,7 +105,6 @@ typedef struct _proc {
 /* For flags above */
 #define PFLAG_HILIGHT   0x01
 #define PFLAG_THREAD    0x02
-#define PFLAG_APPLE     0x04
 
 typedef struct _child {
     PROC *child;
@@ -933,20 +932,24 @@ static int read_cmdline(pid_t pid, char *buffer, size_t buffer_size)
  * are left out: they hold the shells and tools people run themselves.
  * /System/ also covers the cryptexes in /System/Volumes/Preboot. Apps
  * people open (regular apps, see apps.m) are theirs, even Safari or
- * Finder. A process whose path can't be read is not Apple's, except
- * kernel_task (PID 0), which has no executable.
+ * Finder. /System/Volumes/Data/ is the writable Data volume, so paths
+ * there are not Apple's. A process whose path can't be read is not
+ * Apple's, except kernel_task (PID 0), which has no executable.
  */
 static int is_apple(pid_t pid)
 {
     static const char *const prefixes[] = {
         "/System/", "/Library/Apple/", "/usr/libexec/", "/usr/sbin/", "/sbin/"
     };
+    static const char data[] = "/System/Volumes/Data/";
     char path[PROC_PIDPATHINFO_MAXSIZE];
     size_t i;
 
     if (pid == 0)
         return 1;
     if (proc_pidpath(pid, path, sizeof path) <= 0)
+        return 0;
+    if (!strncmp(path, data, strlen(data)))
         return 0;
 
     for (i = 0; i < sizeof prefixes / sizeof *prefixes; i++)
@@ -960,22 +963,26 @@ static int is_apple(pid_t pid)
  * An Apple process stays when something below it stays, which keeps the
  * path from launchd to the user's processes, and when something above it
  * is not Apple's, which keeps the tools the user runs (ping, lsof).
+ * The process given to -H stays, though its Apple-only subtrees don't.
  * Threads go with their process. Unlinked processes stay in the list,
  * already pruned, so "pstree PID" and -s still find them.
  * Returns whether current stays.
+ *
+ * Processes are classified here, after read_proc(): asking AppKit for the
+ * regular apps starts a thread in pstree, which read_proc() would list.
  */
-static int prune_apple(PROC *current, int below_other)
+static int prune_apple(PROC *current, int below_other, pid_t keep_pid)
 {
     CHILD **walk, *gone;
     int keep;
 
-    below_other = below_other || !(current->flags & PFLAG_APPLE);
-    keep = below_other;
+    below_other = below_other || !is_apple(current->pid);
+    keep = below_other || (keep_pid && current->pid == keep_pid);
 
     for (walk = &current->children; *walk; ) {
         if ((*walk)->child->flags & PFLAG_THREAD) {
             walk = &(*walk)->next;
-        } else if (prune_apple((*walk)->child, below_other)) {
+        } else if (prune_apple((*walk)->child, below_other, keep_pid)) {
             keep = 1;
             walk = &(*walk)->next;
         } else {
@@ -987,13 +994,13 @@ static int prune_apple(PROC *current, int below_other)
     return keep;
 }
 
-static void hide_apple_procs(void)
+static void hide_apple_procs(pid_t keep_pid)
 {
     PROC *walk;
 
     for (walk = list; walk; walk = walk->next)
         if (!walk->parent)
-            (void) prune_apple(walk, 0);
+            (void) prune_apple(walk, 0, keep_pid);
 }
 
 /*
@@ -1125,8 +1132,6 @@ static void read_proc(const pid_t root_pid)
 
     this = add_proc(comm, pid, ppid, pgid, uid, args, size, 0,
                     process_age_sec, lnksize ? buffer2 : NULL, lnksize);
-    if (hide_apple && is_apple(pid))
-      this->flags |= PFLAG_APPLE;
     if (!hide_threads)
       add_threads(this, comm);
   }
@@ -1400,7 +1405,7 @@ int main(int argc, char **argv)
         usage();
     read_proc(root_pid);
     if (hide_apple)
-        hide_apple_procs();
+        hide_apple_procs(highlight);
     for (current = find_proc(highlight); current;
          current = current->parent)
         current->flags |= PFLAG_HILIGHT;
